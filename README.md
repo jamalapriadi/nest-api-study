@@ -142,6 +142,7 @@ Gunakan alur ini jika Anda ingin mengosongkan database dan membuat satu file mig
 
 ## 📚 API Specification
 
+- **OpenAPI spec RBAC:** [`openapi.yaml`](./openapi.yaml)
 - **Base URL:** `http://localhost:3000` (sesuai `PORT` pada `.env`)
 - **Content-Type:** `application/json`
 - **Validasi Global:** `ValidationPipe` aktif (`whitelist: true`, `forbidNonWhitelisted: true`, `transform: true`) — field yang tidak ada di DTO akan ditolak dengan HTTP `400 Bad Request`.
@@ -448,6 +449,41 @@ Relasi 1-to-1 terhadap `orders` (1 order maksimal 1 data pengiriman). Menggunaka
 }
 ```
 *Field opsional: `trackingNumber`, `status` (`pending` \| `shipped` \| `delivered` \| `returned`, default `pending`), `shippedAt` (terisi otomatis saat `shipped`/`delivered`), `deliveredAt` (terisi otomatis saat `delivered`).*
+
+---
+
+### 11. Roles & Permissions (`/roles`, `/permissions`)
+
+Role dan permission dihapus secara soft delete. Assignment menggunakan UUID user, role, dan permission.
+
+| Method | Endpoint | Deskripsi |
+| :--- | :--- | :--- |
+| `GET` | `/roles` | Menampilkan semua role yang belum dihapus. |
+| `GET` | `/roles/:id` | Menampilkan detail role. |
+| `POST` | `/roles` | Membuat role. |
+| `PUT` | `/roles/:id` | Mengubah role. |
+| `DELETE` | `/roles/:id` | Menghapus role. |
+| `GET` | `/permissions` | Menampilkan semua permission yang belum dihapus. |
+| `GET` | `/permissions/:id` | Menampilkan detail permission. |
+| `POST` | `/permissions` | Membuat permission. |
+| `PUT` | `/permissions/:id` | Mengubah permission. |
+| `DELETE` | `/permissions/:id` | Menghapus permission. |
+| `GET` | `/roles/:id/users` | Menampilkan user yang memiliki role. |
+| `POST` | `/roles/:id/users/:userId` | Assign user ke role. |
+| `DELETE` | `/roles/:id/users/:userId` | Menghapus assignment user dari role. |
+| `GET` | `/roles/:id/permissions` | Menampilkan permission pada role. |
+| `POST` | `/roles/:id/permissions/:permissionId` | Assign permission ke role. |
+| `DELETE` | `/roles/:id/permissions/:permissionId` | Menghapus permission dari role. |
+
+Payload untuk membuat role maupun permission: `name` wajib; `description` dan `isActive` opsional. `PUT` menerima sebagian field yang sama.
+
+```json
+{
+  "name": "admin",
+  "description": "Administrator",
+  "isActive": true
+}
+```
 
 ---
 

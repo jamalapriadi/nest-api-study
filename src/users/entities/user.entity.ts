@@ -1,4 +1,6 @@
-import { Column, CreateDateColumn, DeleteDateColumn, Entity, PrimaryGeneratedColumn, UpdateDateColumn } from "typeorm";
+import { Column, CreateDateColumn, DeleteDateColumn, Entity, OneToMany, PrimaryGeneratedColumn, UpdateDateColumn } from "typeorm";
+import type { Relation } from "typeorm";
+import { UserRole } from "../../roles/entities/user-role.entity.js";
 
 @Entity({name:'users'})
 export class User{
@@ -28,6 +30,9 @@ export class User{
 
     @Column({type:'boolean', default: true})
     isActive: boolean;
+
+    @OneToMany(() => UserRole, (userRole) => userRole.user)
+    roles: Relation<UserRole[]>;
 
     @CreateDateColumn({name:'created_at'})
     createdAt: Date;
