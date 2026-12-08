@@ -11,6 +11,6 @@ import { PermissionsGuard } from './guards/permissions.guard.js';
 @Module({
   imports: [UsersModule],
   providers: [PermissionsGuard],
-  exports: [PermissionsGuard],
+  exports: [PermissionsGuard, UsersModule],
 })
 export class CommonModule {}
