@@ -8,6 +8,10 @@ import { Repository } from 'typeorm';
 import { Category } from './entities/categories.entity.js';
 import { CreateCategoryDto } from './dto/createCategory.dto.js';
 
+/**
+ * Service yang menangani logika bisnis dan akses database untuk entitas Category (kategori buku),
+ * termasuk validasi agar tidak ada nama kategori yang duplikat.
+ */
 @Injectable()
 export class CategoriesService {
     constructor(
@@ -15,14 +19,19 @@ export class CategoriesService {
         private readonly categoryRepository: Repository<Category>
     ) {}
 
-    //menampilkan semua data kategori
+    /**
+     * Mengambil seluruh data kategori, diurutkan dari yang terbaru.
+     */
     async findAll(): Promise<Category[]> {
         return await this.categoryRepository.find({
             order: { createdAt: 'DESC' }
         });
     }
 
-    //menampilkan data kategori berdasarkan id
+    /**
+     * Mencari satu kategori berdasarkan ID.
+     * Melempar NotFoundException jika kategori tidak ditemukan.
+     */
     async findById(id: string): Promise<Category> {
         const category = await this.categoryRepository.findOneBy({ id });
 
@@ -33,8 +42,11 @@ export class CategoriesService {
         return category;
     }
 
-    //menyimpan data kategori baru
+    /**
+     * Membuat kategori baru setelah memastikan nama kategori belum terdaftar.
+     */
     async create(category: CreateCategoryDto): Promise<Category> {
+        // Cek apakah nama kategori sudah ada untuk menghindari duplikasi
         const existingCategory = await this.categoryRepository.findOneBy({
             name: category.name
         });
@@ -45,15 +57,20 @@ export class CategoriesService {
             );
         }
 
+        // Buat instance entity Category dari DTO lalu simpan ke database
         const newCategory = this.categoryRepository.create(category);
 
         return await this.categoryRepository.save(newCategory);
     }
 
-    //mengubah data kategori berdasarkan id
+    /**
+     * Memperbarui data kategori berdasarkan ID.
+     * Jika nama diubah, dicek terlebih dahulu agar tidak bentrok dengan kategori lain.
+     */
     async update(id: string, updateCategory: CreateCategoryDto): Promise<Category> {
         const category = await this.findById(id);
 
+        // Validasi keunikan hanya ketika nama kategori benar-benar berubah
         if (updateCategory.name !== category.name) {
             const existingCategory = await this.categoryRepository.findOneBy({
                 name: updateCategory.name
@@ -66,6 +83,7 @@ export class CategoriesService {
             }
         }
 
+        // Gabungkan data baru ke entity yang ditemukan lalu simpan
         const updatedCategory = this.categoryRepository.merge(
             category,
             updateCategory
@@ -74,8 +92,11 @@ export class CategoriesService {
         return await this.categoryRepository.save(updatedCategory);
     }
 
-    //menghapus data kategori berdasarkan id
+    /**
+     * Menghapus data kategori secara permanen (hard-delete) berdasarkan ID.
+     */
     async remove(id: string): Promise<{ message: string; deletedId: string }> {
+        // Pastikan kategori ada sebelum dihapus
         await this.findById(id);
 
         await this.categoryRepository.delete(id);

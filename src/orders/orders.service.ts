@@ -12,17 +12,30 @@ import { CreateOrderDto } from './dto/create-order.dto.js';
 import { OrderItem } from './entities/order-item.entity.js';
 import { Order } from './entities/order.entity.js';
 
+/**
+ * Service yang mengelola logika bisnis pesanan (`Order`) dan detail itemnya (`OrderItem`).
+ * Operasi tulis (create, update, remove) dibungkus dalam database transaction
+ * agar perubahan tabel `orders`, `order_items`, dan stok pada tabel `books` selalu konsisten.
+ */
 @Injectable()
 export class OrdersService {
+    /**
+     * Menyuntikkan repository Order untuk query baca, serta `DataSource`
+     * untuk menjalankan database transaction (`dataSource.transaction`).
+     */
     constructor(
         @InjectRepository(Order)
         private readonly orderRepository: Repository<Order>,
         private readonly dataSource: DataSource
     ) {}
 
-    //menampilkan semua data order beserta detail item dan customer
+    /**
+     * Mengambil seluruh data pesanan beserta relasi pelanggan (`customer`)
+     * dan detail item pesanan (`items` beserta data `book` masing-masing).
+     */
     async findAll(): Promise<Order[]> {
         return await this.orderRepository.find({
+            // Nested relations: ambil order -> customer, serta order -> items -> book
             relations: {
                 customer: true,
                 items: {
@@ -33,7 +46,10 @@ export class OrdersService {
         });
     }
 
-    //menampilkan data order berdasarkan id
+    /**
+     * Mencari satu pesanan berdasarkan ID beserta data pelanggan dan item bukunya.
+     * Melempar `NotFoundException` (HTTP 404) jika pesanan tidak ditemukan.
+     */
     async findById(id: string): Promise<Order> {
         const order = await this.orderRepository.findOne({
             where: { id },
@@ -52,10 +68,13 @@ export class OrdersService {
         return order;
     }
 
-    //menambahkan order baru beserta order_items dan mengurangi stok buku dalam 1 transaksi
+    /**
+     * Membuat pesanan baru beserta detail item (`order_items`) dan mengurangi stok buku
+     * dalam satu transaksi atomik. Jika salah satu langkah gagal, seluruh perubahan di-rollback.
+     */
     async create(orderData: CreateOrderDto): Promise<Order> {
         return await this.dataSource.transaction(async (manager) => {
-            //1. cek apakah customer tersedia
+            // 1. Pastikan pelanggan (customer) yang membuat pesanan benar-benar ada
             const customer = await manager.findOneBy(Customer, {
                 id: orderData.customerId,
             });
@@ -65,7 +84,7 @@ export class OrdersService {
                 );
             }
 
-            //2. hitung total quantity yang diminta per bookId
+            // 2. Agregasi total jumlah (quantity) per bookId jika buku yang sama muncul lebih dari sekali
             const requestedQuantities = new Map<string, number>();
             for (const item of orderData.items) {
                 requestedQuantities.set(
@@ -74,7 +93,8 @@ export class OrdersService {
                 );
             }
 
-            //3. kunci baris buku (pessimistic_write) dan cek ketersediaan serta stok
+            // 3. Kunci baris buku dengan `pessimistic_write` (SELECT ... FOR UPDATE) secara terurut
+            //    agar aman dari race condition saat stok berkurang dan mencegah deadlock
             const books = new Map<string, Book>();
             for (const [bookId, quantity] of [...requestedQuantities].sort(
                 ([a], [b]) => a.localeCompare(b)
@@ -99,7 +119,7 @@ export class OrdersService {
                 books.set(bookId, book);
             }
 
-            //4. simpan data header order ke tabel orders
+            // 4. Buat dan simpan header pesanan ke tabel `orders` (totalAmount sementara 0)
             const order = manager.create(Order, {
                 customerId: orderData.customerId,
                 orderNumber: orderData.orderNumber,
@@ -113,7 +133,8 @@ export class OrdersService {
             });
             const savedOrder = await manager.save(Order, order);
 
-            //5. buat dan simpan detail pesanan ke tabel order_items (snapshot harga buku)
+            // 5. Hitung subtotal & total dalam satuan sen (integer) untuk menghindari galat floating-point,
+            //    lalu simpan snapshot harga buku ke tabel `order_items`
             let totalAmountInCents = 0;
             const orderItems = orderData.items.map((item) => {
                 const book = books.get(item.bookId);
@@ -138,7 +159,7 @@ export class OrdersService {
 
             const savedItems = await manager.save(OrderItem, orderItems);
 
-            //6. kurangi stok setiap buku yang dipesan
+            // 6. Kurangi stok setiap buku sesuai jumlah yang dipesan
             for (const [bookId, quantity] of requestedQuantities) {
                 const book = books.get(bookId);
                 if (!book) {
@@ -149,17 +170,20 @@ export class OrdersService {
                 await manager.save(Book, book);
             }
 
-            //7. perbarui totalAmount pada order
+            // 7. Perbarui kolom totalAmount pada header order berdasarkan hasil penjumlahan item
             savedOrder.totalAmount = totalAmountInCents / 100;
             savedOrder.items = savedItems;
             return await manager.save(Order, savedOrder);
         });
     }
 
-    //mengubah data order beserta order_items dan menyesuaikan stok buku dalam 1 transaksi
+    /**
+     * Memperbarui pesanan beserta daftar itemnya dan menyesuaikan kembali stok buku
+     * (mengembalikan stok item lama lalu mengurangi stok item baru) dalam satu transaksi atomik.
+     */
     async update(id: string, updateOrder: CreateOrderDto): Promise<Order> {
         return await this.dataSource.transaction(async (manager) => {
-            //1. cari order beserta item lamanya
+            // 1. Cari pesanan yang akan diubah beserta daftar item lamanya
             const existingOrder = await manager.findOne(Order, {
                 where: { id },
                 relations: { items: true },
@@ -168,7 +192,7 @@ export class OrdersService {
                 throw new NotFoundException(`Order ${id} tidak ditemukan`);
             }
 
-            //2. cek apakah customer tersedia
+            // 2. Pastikan pelanggan yang dituju tersedia di database
             const customer = await manager.findOneBy(Customer, {
                 id: updateOrder.customerId,
             });
@@ -178,7 +202,7 @@ export class OrdersService {
                 );
             }
 
-            //3. hitung quantity lama dan quantity baru per bookId
+            // 3. Rekap total quantity lama (dari database) dan quantity baru (dari request) per bookId
             const oldQuantities = new Map<string, number>();
             for (const item of existingOrder.items ?? []) {
                 oldQuantities.set(
@@ -195,7 +219,8 @@ export class OrdersService {
                 );
             }
 
-            //4. kunci semua buku yang terlibat (lama & baru) dengan urutan tetap agar bebas deadlock
+            // 4. Gabungkan seluruh ID buku lama & baru, urutkan secara konsisten untuk mencegah deadlock,
+            //    lalu kunci barisnya dengan `pessimistic_write`
             const allBookIds = [
                 ...new Set([...oldQuantities.keys(), ...newQuantities.keys()]),
             ].sort((a, b) => a.localeCompare(b));
@@ -208,6 +233,7 @@ export class OrdersService {
                 });
 
                 if (!book) {
+                    // Hanya error jika buku yang tidak ditemukan diminta pada daftar item baru
                     if (newQuantities.has(bookId)) {
                         throw new NotFoundException(
                             `Buku ${bookId} tidak ditemukan`
@@ -219,7 +245,7 @@ export class OrdersService {
                 books.set(bookId, book);
             }
 
-            //5. kembalikan stok dari item lama
+            // 5. Kembalikan stok dari item pesanan lama terlebih dahulu
             for (const [bookId, oldQty] of oldQuantities) {
                 const book = books.get(bookId);
                 if (book) {
@@ -227,7 +253,7 @@ export class OrdersService {
                 }
             }
 
-            //6. validasi dan kurangi stok untuk item baru
+            // 6. Validasi ketersediaan & kecukupan stok, lalu kurangi stok untuk item pesanan baru
             for (const [bookId, newQty] of newQuantities) {
                 const book = books.get(bookId);
                 if (!book) {
@@ -245,12 +271,12 @@ export class OrdersService {
                 book.stock -= newQty;
             }
 
-            //7. simpan perubahan stok semua buku yang terlibat
+            // 7. Simpan perubahan stok seluruh buku yang terlibat ke database
             for (const book of books.values()) {
                 await manager.save(Book, book);
             }
 
-            //8. hapus detail order lama dan simpan detail order baru
+            // 8. Hapus seluruh item pesanan lama lalu simpan daftar item pesanan yang baru
             await manager.delete(OrderItem, { orderId: id });
 
             let totalAmountInCents = 0;
@@ -262,6 +288,7 @@ export class OrdersService {
                     );
                 }
 
+                // Hitung ulang harga & subtotal dalam satuan sen agar akurat
                 const priceInCents = Math.round(Number(book.price) * 100);
                 const subtotalInCents = priceInCents * item.quantity;
                 totalAmountInCents += subtotalInCents;
@@ -277,7 +304,7 @@ export class OrdersService {
 
             const savedItems = await manager.save(OrderItem, newOrderItems);
 
-            //9. perbarui data header order
+            // 9. Perbarui seluruh atribut header order (alamat pengiriman, status, dan totalAmount baru)
             existingOrder.customerId = updateOrder.customerId;
             existingOrder.orderNumber = updateOrder.orderNumber;
             existingOrder.status = updateOrder.status ?? existingOrder.status;
@@ -294,7 +321,10 @@ export class OrdersService {
         });
     }
 
-    //menghapus data order dan mengembalikan stok buku dalam 1 transaksi
+    /**
+     * Menghapus pesanan beserta seluruh itemnya secara permanen dan mengembalikan
+     * stok buku yang sebelumnya dipesan dalam satu transaksi atomik.
+     */
     async remove(id: string): Promise<{ message: string; deletedId: string }> {
         return await this.dataSource.transaction(async (manager) => {
             const existingOrder = await manager.findOne(Order, {
@@ -306,7 +336,7 @@ export class OrdersService {
                 throw new NotFoundException(`Order ${id} tidak ditemukan`);
             }
 
-            //kembalikan stok buku sesuai item pada order yang dihapus
+            // Rekap jumlah stok yang perlu dikembalikan untuk setiap buku
             const restoreQuantities = new Map<string, number>();
             for (const item of existingOrder.items ?? []) {
                 restoreQuantities.set(
@@ -315,6 +345,7 @@ export class OrdersService {
                 );
             }
 
+            // Kunci baris buku secara terurut lalu tambahkan kembali stoknya
             for (const [bookId, quantity] of [...restoreQuantities].sort(
                 ([a], [b]) => a.localeCompare(b)
             )) {
@@ -329,6 +360,7 @@ export class OrdersService {
                 }
             }
 
+            // Hapus child (order_items) terlebih dahulu, lalu hapus parent (orders)
             await manager.delete(OrderItem, { orderId: id });
             await manager.delete(Order, id);
 

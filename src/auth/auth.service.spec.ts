@@ -4,35 +4,50 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { User } from '../users/entities/user.entity.js';
+import * as argon2 from 'argon2';
+import { UsersService } from '../users/users.service.js';
 import { AuthService } from './auth.service.js';
+import { RefreshToken } from './entities/refresh-token.entity.js';
 
 describe('AuthService', () => {
   let service: AuthService;
-  const userRepository = {
-    findOneBy: vi.fn(),
-    create: vi.fn((data: unknown) => data),
-    save: vi.fn(),
+
+  const usersService = {
+    create: vi.fn(),
+    findByEmail: vi.fn(),
+    findByEmailWithPassword: vi.fn(),
+    findById: vi.fn(),
+    updatePassword: vi.fn(),
   };
 
-  const registerDto = {
-    nama: 'Budi Santoso',
-    email: 'budi@example.com',
-    phone: '081234567890',
-    alamat: 'Jl. Merdeka No. 1, Tegal',
-    password: 'password123',
-    confirmPassword: 'password123',
+  const jwtService = {
+    signAsync: vi.fn().mockResolvedValue('signed-jwt-token'),
+  };
+
+  const configService = {
+    get: vi.fn().mockReturnValue('15m'),
+  };
+
+  const refreshTokenRepository = {
+    create: vi.fn((value) => value),
+    save: vi.fn(async (value) => value),
+    findOne: vi.fn(),
   };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AuthService,
+        { provide: UsersService, useValue: usersService },
+        { provide: JwtService, useValue: jwtService },
+        { provide: ConfigService, useValue: configService },
         {
-          provide: getRepositoryToken(User),
-          useValue: userRepository,
+          provide: getRepositoryToken(RefreshToken),
+          useValue: refreshTokenRepository,
         },
       ],
     }).compile();
@@ -44,162 +59,151 @@ describe('AuthService', () => {
     vi.clearAllMocks();
   });
 
-  it('registers a new user with hashed password and omits password in response', async () => {
-    userRepository.findOneBy.mockResolvedValue(null);
-    userRepository.save.mockImplementation(async (user: Partial<User>) => ({
-      ...user,
-      id: 'user-id',
-      role: 'user',
-      isActive: true,
-    }));
+  it('registers a new user and omits password in response', async () => {
+    usersService.create.mockResolvedValue({
+      id: 'user-1',
+      nama: 'Budi',
+      email: 'budi@mail.com',
+    });
 
-    const result = await service.register(registerDto);
+    const result = await service.register({
+      nama: 'Budi',
+      email: 'budi@mail.com',
+      password: 'password123',
+      confirmPassword: 'password123',
+    });
 
-    expect(result.message).toBe('Registrasi berhasil');
-    expect(result.user.id).toBe('user-id');
-    expect(result.user.email).toBe(registerDto.email);
-    expect('password' in result.user).toBe(false);
-
-    const savedArg = userRepository.save.mock.calls[0][0] as User;
-    expect(savedArg.password).not.toBe(registerDto.password);
-    expect(savedArg.password).toContain(':');
+    expect(result).toEqual({
+      id: 'user-1',
+      nama: 'Budi',
+      email: 'budi@mail.com',
+    });
+    expect(usersService.create).toHaveBeenCalledTimes(1);
   });
 
   it('rejects register when password and confirmPassword do not match', async () => {
     await expect(
       service.register({
-        ...registerDto,
-        confirmPassword: 'different-password',
+        nama: 'Budi',
+        email: 'budi@mail.com',
+        password: 'password123',
+        confirmPassword: 'different123',
       }),
     ).rejects.toThrow(BadRequestException);
-
-    expect(userRepository.save).not.toHaveBeenCalled();
+    expect(usersService.create).not.toHaveBeenCalled();
   });
 
-  it('rejects register when email already exists', async () => {
-    userRepository.findOneBy.mockResolvedValue({
-      id: 'user-id',
-      email: registerDto.email,
-    });
-
-    await expect(service.register(registerDto)).rejects.toThrow(
-      ConflictException,
+  it('propagates ConflictException when email already exists', async () => {
+    usersService.create.mockRejectedValue(
+      new ConflictException('Email sudah digunakan'),
     );
+
+    await expect(
+      service.register({
+        nama: 'Budi',
+        email: 'budi@mail.com',
+        password: 'password123',
+      }),
+    ).rejects.toThrow(ConflictException);
   });
 
-  it('logs in a registered user and returns accessToken', async () => {
-    let storedUser: User | null = null;
-    userRepository.findOneBy.mockImplementation(async () => storedUser);
-    userRepository.save.mockImplementation(async (user: Partial<User>) => {
-      storedUser = {
-        ...user,
-        id: 'user-id',
-        role: 'user',
-        isActive: true,
-      } as User;
-      return storedUser;
+  it('logs in a valid user using Argon2id and returns JWT + refresh token', async () => {
+    const hash = await argon2.hash('password123', { type: argon2.argon2id });
+    usersService.findByEmailWithPassword.mockResolvedValue({
+      id: 'user-1',
+      email: 'budi@mail.com',
+      password: hash,
+      isActive: true,
     });
 
-    await service.register(registerDto);
-
-    const loginResult = await service.login({
-      email: registerDto.email,
-      password: registerDto.password,
+    const result = await service.login({
+      email: 'budi@mail.com',
+      password: 'password123',
     });
 
-    expect(loginResult.message).toBe('User berhasil login');
-    expect(loginResult.accessToken.split('.')).toHaveLength(3);
-    expect(loginResult.user.email).toBe(registerDto.email);
-    expect('password' in loginResult.user).toBe(false);
+    expect(result.access_token).toBe('signed-jwt-token');
+    expect(result.token_type).toBe('Bearer');
+    expect(result.expires_in).toBe(900);
+    expect(result.refresh_token).toBeTruthy();
+    expect(jwtService.signAsync).toHaveBeenCalledWith({ sub: 'user-1' });
+    expect(refreshTokenRepository.save).toHaveBeenCalledTimes(1);
   });
 
   it('rejects login with wrong password', async () => {
-    let storedUser: User | null = null;
-    userRepository.findOneBy.mockImplementation(async () => storedUser);
-    userRepository.save.mockImplementation(async (user: Partial<User>) => {
-      storedUser = {
-        ...user,
-        id: 'user-id',
-        role: 'user',
-        isActive: true,
-      } as User;
-      return storedUser;
+    const hash = await argon2.hash('password123', { type: argon2.argon2id });
+    usersService.findByEmailWithPassword.mockResolvedValue({
+      id: 'user-1',
+      email: 'budi@mail.com',
+      password: hash,
+      isActive: true,
     });
-
-    await service.register(registerDto);
 
     await expect(
       service.login({
-        email: registerDto.email,
-        password: 'wrong-password',
+        email: 'budi@mail.com',
+        password: 'wrongpassword',
       }),
     ).rejects.toThrow(UnauthorizedException);
   });
 
+  it('rotates refresh token on refresh and revokes on logout', async () => {
+    const storedToken = {
+      id: 'rt-1',
+      userId: 'user-1',
+      tokenHash: 'hash',
+      expiresAt: new Date(Date.now() + 60_000),
+      revokedAt: null as Date | null,
+    };
+    refreshTokenRepository.findOne.mockResolvedValue(storedToken);
+    usersService.findById.mockResolvedValue({ id: 'user-1', isActive: true });
+
+    const refreshed = await service.refresh('raw-refresh-token');
+    expect(refreshed.access_token).toBe('signed-jwt-token');
+    expect(storedToken.revokedAt).toBeInstanceOf(Date);
+
+    const logoutRes = await service.logout('raw-refresh-token');
+    expect(logoutRes).toEqual({ message: 'Logout berhasil' });
+  });
+
   it('supports forgotPassword, passwordRecovery, and verifyPassword flow', async () => {
-    let storedUser: User | null = null;
-    userRepository.findOneBy.mockImplementation(async () => storedUser);
-    userRepository.save.mockImplementation(async (user: Partial<User>) => {
-      storedUser = {
-        ...user,
-        id: 'user-id',
-        role: 'user',
-        isActive: true,
-      } as User;
-      return storedUser;
+    const hash = await argon2.hash('password123', { type: argon2.argon2id });
+    usersService.findByEmail.mockResolvedValue({
+      id: 'user-1',
+      email: 'budi@mail.com',
+    });
+    usersService.findByEmailWithPassword.mockResolvedValue({
+      id: 'user-1',
+      email: 'budi@mail.com',
+      password: hash,
     });
 
-    await service.register(registerDto);
-
-    const verifyOld = await service.verifyPassword({
-      email: registerDto.email,
-      password: registerDto.password,
-    });
-    expect(verifyOld).toEqual({ message: 'Password sesuai', isValid: true });
-
-    const verifyWrong = await service.verifyPassword({
-      email: registerDto.email,
-      password: 'salah',
-    });
-    expect(verifyWrong).toEqual({
-      message: 'Password tidak sesuai',
-      isValid: false,
-    });
-
-    const forgot = await service.forgotPassword({ email: registerDto.email });
+    const forgot = await service.forgotPassword({ email: 'budi@mail.com' });
     expect(forgot.resetToken).toBeTruthy();
-    expect(forgot.expiresAt).toBeInstanceOf(Date);
 
-    const recovery = await service.passwordRecovery({
-      email: registerDto.email,
+    const recovered = await service.passwordRecovery({
+      email: 'budi@mail.com',
       resetToken: forgot.resetToken,
       newPassword: 'newpassword123',
       confirmPassword: 'newpassword123',
     });
-    expect(recovery).toEqual({ message: 'Password berhasil diubah' });
+    expect(recovered).toEqual({ message: 'Password berhasil diubah' });
+    expect(usersService.updatePassword).toHaveBeenCalledWith(
+      'user-1',
+      'newpassword123',
+    );
 
-    const verifyNew = await service.verifyPassword({
-      email: registerDto.email,
-      password: 'newpassword123',
+    const verified = await service.verifyPassword({
+      email: 'budi@mail.com',
+      password: 'password123',
     });
-    expect(verifyNew).toEqual({ message: 'Password sesuai', isValid: true });
-
-    // token tidak bisa dipakai ulang
-    await expect(
-      service.passwordRecovery({
-        email: registerDto.email,
-        resetToken: forgot.resetToken,
-        newPassword: 'anotherpassword',
-        confirmPassword: 'anotherpassword',
-      }),
-    ).rejects.toThrow(BadRequestException);
+    expect(verified.isValid).toBe(true);
   });
 
   it('throws NotFoundException on forgotPassword when email does not exist', async () => {
-    userRepository.findOneBy.mockResolvedValue(null);
+    usersService.findByEmail.mockResolvedValue(null);
 
     await expect(
-      service.forgotPassword({ email: 'missing@example.com' }),
+      service.forgotPassword({ email: 'missing@mail.com' }),
     ).rejects.toThrow(NotFoundException);
   });
 });

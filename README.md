@@ -140,8 +140,53 @@ Gunakan alur ini jika Anda ingin mengosongkan database dan membuat satu file mig
 
 ---
 
+## 🌱 Seeder Sample Data (Roles, Permissions & Akun Demo)
+
+Proyek ini menyediakan script seeder ([`src/database/seed.ts`](./src/database/seed.ts)) yang bersifat **idempotent** (aman dijalankan berulang kali tanpa duplikasi) untuk mengisi data awal RBAC beserta akun demo agar aplikasi dapat langsung diuji setelah `git clone`.
+
+### Cara Menjalankan Setelah Clone
+
+1. **Install dependencies:**
+   ```bash
+   npm install
+   ```
+2. **Nyalakan PostgreSQL** (misalnya via Docker Compose) dan pastikan file `.env` sudah dikonfigurasi:
+   ```bash
+   docker compose up -d
+   ```
+3. **Jalankan migrasi database:**
+   ```bash
+   npm run migration:run
+   ```
+4. **Jalankan seeder sample data (role, permission, dan akun demo):**
+   ```bash
+   npm run seed
+   ```
+5. **Jalankan server:**
+   ```bash
+   npm run start:dev
+   ```
+
+### Data yang Otomatis Diisi oleh `npm run seed`
+
+- **40 Permissions** berformat `<module>.<action>` (contoh: `book.view`, `book.create`, `book.edit`, `book.edit.own`, `book.delete`, `order.create`, `user.manage`, dll.).
+- **4 Roles** (`admin`, `editor`, `staff`, `user`) beserta relasinya di tabel `role_permissions`.
+- **4 Akun Demo** (sudah terhubung ke tabel `user_roles`):
+
+| Role | Email | Password | Hak Akses Utama |
+| :--- | :--- | :--- | :--- |
+| `admin` | `admin@mail.com` | `admin123456` | Akses penuh ke seluruh modul + manajemen user, role, & permission *(bisa diubah via env `SEED_ADMIN_EMAIL` & `SEED_ADMIN_PASSWORD`)* |
+| `editor` | `editor@mail.com` | `editor123456` | Mengelola katalog buku (`book`, `author`, `category`, `publisher`); edit buku dibatasi hanya milik sendiri (`book.edit.own`) |
+| `staff` | `staff@mail.com` | `staff123456` | Staf operasional untuk mengelola `customer`, `customer_address`, `order`, `payment`, dan `shipment` |
+| `user` | `user@mail.com` | `user123456` | Pelanggan terdaftar (membaca katalog, mengelola data pelanggan/alamat, membuat order & payment, melihat shipment) |
+
+> Lihat rincian lengkap daftar permission dan matriks akses per URL di [`docs/ROLES_AND_PERMISSIONS.md`](./docs/ROLES_AND_PERMISSIONS.md).
+
+---
+
 ## 📚 API Specification
 
+- **Dokumentasi Role & Permission (RBAC/ABAC):** [`docs/ROLES_AND_PERMISSIONS.md`](./docs/ROLES_AND_PERMISSIONS.md)
 - **OpenAPI spec RBAC:** [`openapi.yaml`](./openapi.yaml)
 - **Base URL:** `http://localhost:3000` (sesuai `PORT` pada `.env`)
 - **Content-Type:** `application/json`

@@ -48,6 +48,8 @@ describe('PermissionsService', () => {
     ).resolves.toEqual(permission);
     expect(permissionRepository.save).toHaveBeenCalledWith({
       name: 'books:read',
+      description: undefined,
+      isActive: undefined,
     });
   });
 

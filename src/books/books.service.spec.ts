@@ -1,8 +1,9 @@
-import { NotFoundException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { Author } from '../author/entities/author.entity.js';
+import { CaslAbilityFactory } from '../casl/casl-ability.factory.js';
 import { Category } from '../categories/entities/categories.entity.js';
 import { Publisher } from '../publishers/entities/publishers.entity.js';
 import { BooksService } from './books.service.js';
@@ -34,6 +35,10 @@ describe('BooksService', () => {
     ),
   };
 
+  const caslAbilityFactory = {
+    createForUser: vi.fn(),
+  };
+
   const bookId = '00000000-0000-4000-8000-000000000000';
   const categoryId = '11111111-1111-4111-8111-111111111111';
   const publisherId = '22222222-2222-4222-8222-222222222222';
@@ -62,6 +67,10 @@ describe('BooksService', () => {
         {
           provide: DataSource,
           useValue: dataSource,
+        },
+        {
+          provide: CaslAbilityFactory,
+          useValue: caslAbilityFactory,
         },
       ],
     }).compile();
@@ -159,8 +168,14 @@ describe('BooksService', () => {
     expect(manager.findOneBy).toHaveBeenNthCalledWith(2, Publisher, {
       id: publisherId,
     });
-    expect(manager.create).toHaveBeenCalledWith(Book, bookData);
-    expect(manager.save).toHaveBeenNthCalledWith(1, Book, bookData);
+    expect(manager.create).toHaveBeenCalledWith(Book, {
+      ...bookData,
+      authorId: null,
+    });
+    expect(manager.save).toHaveBeenNthCalledWith(1, Book, {
+      ...bookData,
+      authorId: null,
+    });
     expect(manager.save).toHaveBeenNthCalledWith(2, BookAuthor, [
       { bookId, authorId: authorId1 },
       { bookId, authorId: authorId2 },
@@ -230,5 +245,17 @@ describe('BooksService', () => {
       deletedId: bookId,
     });
     expect(bookRepository.softDelete).toHaveBeenCalledWith(bookId);
+  });
+
+  it('rejects update with ForbiddenException when CASL denies access', async () => {
+    const existingBook = { id: bookId, title: 'Andi Book', authorId: 'andi-id' };
+    manager.findOneBy.mockResolvedValueOnce(existingBook);
+    caslAbilityFactory.createForUser.mockResolvedValueOnce({
+      can: vi.fn().mockReturnValue(false),
+    });
+
+    await expect(
+      service.update(bookId, { title: 'Hacked' }, 'budi-id'),
+    ).rejects.toThrow(ForbiddenException);
   });
 });

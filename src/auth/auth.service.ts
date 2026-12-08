@@ -1,295 +1,352 @@
 import {
-    BadRequestException,
-    ConflictException,
-    Injectable,
-    NotFoundException,
-    UnauthorizedException,
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
-import {
-    createHash,
-    createHmac,
-    randomBytes,
-    scrypt as scryptCallback,
-    timingSafeEqual,
-} from 'node:crypto';
-import { promisify } from 'node:util';
-import { Repository } from 'typeorm';
-import { User } from '../users/entities/user.entity.js';
+import * as argon2 from 'argon2';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { IsNull, Repository } from 'typeorm';
+import { UsersService } from '../users/users.service.js';
 import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { PasswordRecoveryDto } from './dto/password-recovery.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { VerifyPasswordDto } from './dto/verify-password.dto.js';
-
-const scrypt = promisify(scryptCallback);
-
-type SafeUser = Omit<User, 'password'>;
+import { RefreshToken } from './entities/refresh-token.entity.js';
 
 interface ResetTokenEntry {
-    tokenHash: string;
-    expiresAt: Date;
+  tokenHash: string;
+  expiresAt: Date;
 }
 
+// Masa berlaku refresh token: 7 hari (dalam milidetik)
+const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * AuthService menangani seluruh alur autentikasi:
+ * - Registrasi akun publik (tanpa hak memilih role admin)
+ * - Login dengan verifikasi password Argon2id & penerbitan JWT + Refresh Token
+ * - Rotasi Refresh Token (`refresh`) & pencabutan sesi (`logout`)
+ * - Lupa password (`forgotPassword`), pemulihan password (`passwordRecovery`), dan verifikasi password
+ */
 @Injectable()
 export class AuthService {
-    //Penyimpanan sementara token reset password (untuk produksi gunakan database/Redis)
-    private readonly resetTokens = new Map<string, ResetTokenEntry>();
+  // Penyimpanan sementara token reset password di memori (untuk produksi gunakan database/Redis)
+  private readonly resetTokens = new Map<string, ResetTokenEntry>();
 
-    constructor(
-        @InjectRepository(User)
-        private readonly userRepository: Repository<User>
-    ) {}
+  constructor(
+    private readonly usersService: UsersService,
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
+    @InjectRepository(RefreshToken)
+    private readonly refreshTokenRepository: Repository<RefreshToken>,
+  ) {}
 
-    //mendaftarkan user baru
-    async register(registerDto: RegisterDto): Promise<{
-        message: string;
-        user: SafeUser;
-    }> {
-        if (registerDto.password !== registerDto.confirmPassword) {
-            throw new BadRequestException(
-                'Password dan konfirmasi password tidak sama'
-            );
-        }
-
-        const existingUser = await this.userRepository.findOneBy({
-            email: registerDto.email
-        });
-
-        if (existingUser) {
-            throw new ConflictException(
-                `Email ${registerDto.email} sudah terdaftar`
-            );
-        }
-
-        const hashedPassword = await this.hashPassword(registerDto.password);
-
-        const newUser = this.userRepository.create({
-            nama: registerDto.nama,
-            email: registerDto.email,
-            phone: registerDto.phone,
-            alamat: registerDto.alamat,
-            foto: registerDto.foto,
-            password: hashedPassword
-        });
-
-        const savedUser = await this.userRepository.save(newUser);
-
-        return {
-            message: 'Registrasi berhasil',
-            user: this.sanitizeUser(savedUser)
-        };
+  /**
+   * Mendaftarkan pengguna baru melalui endpoint publik.
+   * Keamanan: user publik TIDAK diperbolehkan menentukan role admin sendiri.
+   * Password otomatis di-hash menggunakan Argon2id di dalam UsersService.create().
+   */
+  async register(registerDto: RegisterDto): Promise<{
+    id: string;
+    nama: string;
+    email: string;
+  }> {
+    if (
+      registerDto.confirmPassword !== undefined &&
+      registerDto.password !== registerDto.confirmPassword
+    ) {
+      throw new BadRequestException(
+        'Password dan konfirmasi password tidak sama',
+      );
     }
 
-    //login user dan menghasilkan access token
-    async login(loginDto: LoginDto): Promise<{
-        message: string;
-        accessToken: string;
-        user: SafeUser;
-    }> {
-        const user = await this.userRepository.findOneBy({
-            email: loginDto.email
-        });
+    const user = await this.usersService.create({
+      nama: registerDto.nama,
+      email: registerDto.email,
+      password: registerDto.password,
+      phone: registerDto.phone,
+      alamat: registerDto.alamat,
+      foto: registerDto.foto,
+    });
 
-        if (!user) {
-            throw new UnauthorizedException('Email atau password salah');
-        }
+    // Kembalikan hanya data aman tanpa password hash
+    return {
+      id: user.id,
+      nama: user.nama,
+      email: user.email,
+    };
+  }
 
-        if (!user.isActive) {
-            throw new UnauthorizedException('Akun user tidak aktif');
-        }
+  /**
+   * Memproses login pengguna:
+   * 1. Cari user berdasarkan email beserta password hash-nya.
+   * 2. Pastikan user ada dan berstatus aktif (`isActive = true`).
+   * 3. Verifikasi kecocokan password input terhadap hash Argon2id di database.
+   * 4. Jika cocok, terbitkan JWT access token dan refresh token.
+   */
+  async login(loginDto: LoginDto): Promise<{
+    access_token: string;
+    token_type: string;
+    expires_in: number;
+    refresh_token: string;
+  }> {
+    const user = await this.usersService.findByEmailWithPassword(
+      loginDto.email,
+    );
 
-        const isPasswordValid = await this.verifyPasswordHash(
-            loginDto.password,
-            user.password
-        );
-
-        if (!isPasswordValid) {
-            throw new UnauthorizedException('Email atau password salah');
-        }
-
-        const accessToken = this.generateAccessToken(user);
-
-        return {
-            message: 'User berhasil login',
-            accessToken,
-            user: this.sanitizeUser(user)
-        };
+    // Pesan error dibuat generik agar penyerang tidak bisa menebak apakah email terdaftar atau tidak
+    if (!user || !user.isActive) {
+      throw new UnauthorizedException('Email atau password tidak valid');
     }
 
-    //membuat token reset password untuk fitur lupa password
-    async forgotPassword(forgotPasswordDto: ForgotPasswordDto): Promise<{
-        message: string;
-        resetToken: string;
-        expiresAt: Date;
-    }> {
-        const user = await this.userRepository.findOneBy({
-            email: forgotPasswordDto.email
-        });
-
-        if (!user) {
-            throw new NotFoundException(
-                `User dengan email ${forgotPasswordDto.email} tidak ditemukan`
-            );
-        }
-
-        const resetToken = randomBytes(32).toString('hex');
-        const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-
-        this.resetTokens.set(user.email, {
-            tokenHash: this.hashToken(resetToken),
-            expiresAt
-        });
-
-        return {
-            message: 'Token reset password berhasil dibuat',
-            resetToken,
-            expiresAt
-        };
+    // Verifikasi satu arah menggunakan Argon2 (bukan decrypt)
+    const isValid = await argon2.verify(user.password, loginDto.password);
+    if (!isValid) {
+      throw new UnauthorizedException('Email atau password tidak valid');
     }
 
-    //mengubah password menggunakan token dari forgot password
-    async passwordRecovery(
-        passwordRecoveryDto: PasswordRecoveryDto
-    ): Promise<{ message: string }> {
-        if (
-            passwordRecoveryDto.newPassword !==
-            passwordRecoveryDto.confirmPassword
-        ) {
-            throw new BadRequestException(
-                'Password baru dan konfirmasi password tidak sama'
-            );
-        }
+    return this.issueTokens(user.id);
+  }
 
-        const tokenEntry = this.resetTokens.get(passwordRecoveryDto.email);
-        if (!tokenEntry || tokenEntry.expiresAt.getTime() < Date.now()) {
-            this.resetTokens.delete(passwordRecoveryDto.email);
-            throw new BadRequestException(
-                'Token reset password tidak valid atau sudah kedaluwarsa'
-            );
-        }
+  /**
+   * Memperbarui access token yang sudah kedaluwarsa menggunakan refresh token.
+   * Menerapkan "token rotation": refresh token lama langsung dicabut (`revokedAt`)
+   * lalu diterbitkan pasangan access token + refresh token yang baru.
+   */
+  async refresh(refreshToken: string): Promise<{
+    access_token: string;
+    token_type: string;
+    expires_in: number;
+    refresh_token: string;
+  }> {
+    const tokenHash = this.hashToken(refreshToken);
 
-        const incomingHash = Buffer.from(
-            this.hashToken(passwordRecoveryDto.resetToken),
-            'hex'
-        );
-        const storedHash = Buffer.from(tokenEntry.tokenHash, 'hex');
+    // Cari refresh token yang hash-nya cocok dan belum pernah dicabut
+    const storedToken = await this.refreshTokenRepository.findOne({
+      where: { tokenHash, revokedAt: IsNull() },
+    });
 
-        if (
-            incomingHash.length !== storedHash.length ||
-            !timingSafeEqual(incomingHash, storedHash)
-        ) {
-            throw new BadRequestException(
-                'Token reset password tidak valid atau sudah kedaluwarsa'
-            );
-        }
-
-        const user = await this.userRepository.findOneBy({
-            email: passwordRecoveryDto.email
-        });
-
-        if (!user) {
-            throw new NotFoundException(
-                `User dengan email ${passwordRecoveryDto.email} tidak ditemukan`
-            );
-        }
-
-        user.password = await this.hashPassword(passwordRecoveryDto.newPassword);
-        await this.userRepository.save(user);
-
-        //hapus token setelah berhasil digunakan
-        this.resetTokens.delete(passwordRecoveryDto.email);
-
-        return {
-            message: 'Password berhasil diubah'
-        };
+    if (!storedToken || storedToken.expiresAt.getTime() < Date.now()) {
+      throw new UnauthorizedException(
+        'Refresh token tidak valid atau sudah kedaluwarsa',
+      );
     }
 
-    //memverifikasi apakah password cocok dengan yang tersimpan di database
-    async verifyPassword(verifyPasswordDto: VerifyPasswordDto): Promise<{
-        message: string;
-        isValid: boolean;
-    }> {
-        const user = await this.userRepository.findOneBy({
-            email: verifyPasswordDto.email
-        });
-
-        if (!user) {
-            throw new NotFoundException(
-                `User dengan email ${verifyPasswordDto.email} tidak ditemukan`
-            );
-        }
-
-        const isValid = await this.verifyPasswordHash(
-            verifyPasswordDto.password,
-            user.password
-        );
-
-        return {
-            message: isValid ? 'Password sesuai' : 'Password tidak sesuai',
-            isValid
-        };
+    // Pastikan pemilik token masih berstatus aktif
+    const user = await this.usersService.findById(storedToken.userId);
+    if (!user.isActive) {
+      throw new UnauthorizedException('Akun tidak aktif');
     }
 
-    //hash password menggunakan scrypt + random salt
-    private async hashPassword(plainPassword: string): Promise<string> {
-        const salt = randomBytes(16).toString('hex');
-        const derivedKey = (await scrypt(plainPassword, salt, 64)) as Buffer;
-        return `${salt}:${derivedKey.toString('hex')}`;
+    // Cabut refresh token lama agar tidak bisa dipakai ulang
+    storedToken.revokedAt = new Date();
+    await this.refreshTokenRepository.save(storedToken);
+
+    return this.issueTokens(user.id);
+  }
+
+  /**
+   * Logout pengguna dengan mencabut refresh token di database (mengisi `revokedAt`).
+   * Dengan ini refresh token tidak lagi dapat digunakan untuk meminta access token baru.
+   */
+  async logout(refreshToken: string): Promise<{ message: string }> {
+    const tokenHash = this.hashToken(refreshToken);
+    const storedToken = await this.refreshTokenRepository.findOne({
+      where: { tokenHash, revokedAt: IsNull() },
+    });
+
+    if (storedToken) {
+      storedToken.revokedAt = new Date();
+      await this.refreshTokenRepository.save(storedToken);
     }
 
-    //verifikasi plain password terhadap hash di database
-    private async verifyPasswordHash(
-        plainPassword: string,
-        storedPassword: string
-    ): Promise<boolean> {
-        const [salt, keyHex] = storedPassword.split(':');
-        if (!salt || !keyHex) {
-            return false;
-        }
+    return { message: 'Logout berhasil' };
+  }
 
-        const derivedKey = (await scrypt(plainPassword, salt, 64)) as Buffer;
-        const storedKey = Buffer.from(keyHex, 'hex');
+  /**
+   * Membuat token reset password acak (berlaku 15 menit) untuk fitur lupa password.
+   * Hanya hash SHA-256 dari token yang disimpan di server.
+   */
+  async forgotPassword(forgotPasswordDto: ForgotPasswordDto): Promise<{
+    message: string;
+    resetToken: string;
+    expiresAt: Date;
+  }> {
+    const user = await this.usersService.findByEmail(forgotPasswordDto.email);
 
-        if (derivedKey.length !== storedKey.length) {
-            return false;
-        }
-
-        return timingSafeEqual(derivedKey, storedKey);
+    if (!user) {
+      throw new NotFoundException(
+        `User dengan email ${forgotPasswordDto.email} tidak ditemukan`,
+      );
     }
 
-    //hash token reset password sebelum disimpan di memori
-    private hashToken(token: string): string {
-        return createHash('sha256').update(token).digest('hex');
+    const resetToken = randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+    this.resetTokens.set(user.email, {
+      tokenHash: this.hashToken(resetToken),
+      expiresAt,
+    });
+
+    return {
+      message: 'Token reset password berhasil dibuat',
+      resetToken,
+      expiresAt,
+    };
+  }
+
+  /**
+   * Mengubah password user menggunakan reset token yang valid.
+   * Perbandingan hash menggunakan `timingSafeEqual` untuk mencegah timing attack.
+   */
+  async passwordRecovery(
+    passwordRecoveryDto: PasswordRecoveryDto,
+  ): Promise<{ message: string }> {
+    if (
+      passwordRecoveryDto.newPassword !== passwordRecoveryDto.confirmPassword
+    ) {
+      throw new BadRequestException(
+        'Password baru dan konfirmasi password tidak sama',
+      );
     }
 
-    //membuat JWT sederhana (HS256) menggunakan modul crypto bawaan Node.js
-    private generateAccessToken(user: User): string {
-        const secret = process.env.JWT_SECRET ?? 'dev-secret-key';
-        const header = Buffer.from(
-            JSON.stringify({ alg: 'HS256', typ: 'JWT' })
-        ).toString('base64url');
-        const now = Math.floor(Date.now() / 1000);
-        const payload = Buffer.from(
-            JSON.stringify({
-                sub: user.id,
-                email: user.email,
-                role: user.role,
-                iat: now,
-                exp: now + 60 * 60 * 24
-            })
-        ).toString('base64url');
-
-        const signature = createHmac('sha256', secret)
-            .update(`${header}.${payload}`)
-            .digest('base64url');
-
-        return `${header}.${payload}.${signature}`;
+    const tokenEntry = this.resetTokens.get(passwordRecoveryDto.email);
+    if (!tokenEntry || tokenEntry.expiresAt.getTime() < Date.now()) {
+      this.resetTokens.delete(passwordRecoveryDto.email);
+      throw new BadRequestException(
+        'Token reset password tidak valid atau sudah kedaluwarsa',
+      );
     }
 
-    //menghapus field password sebelum data user dikirim ke response
-    private sanitizeUser(user: User): SafeUser {
-        const { password: _, ...safeUser } = user;
-        return safeUser;
+    const incomingHash = Buffer.from(
+      this.hashToken(passwordRecoveryDto.resetToken),
+      'hex',
+    );
+    const storedHash = Buffer.from(tokenEntry.tokenHash, 'hex');
+
+    if (
+      incomingHash.length !== storedHash.length ||
+      !timingSafeEqual(incomingHash, storedHash)
+    ) {
+      throw new BadRequestException(
+        'Token reset password tidak valid atau sudah kedaluwarsa',
+      );
     }
+
+    const user = await this.usersService.findByEmail(passwordRecoveryDto.email);
+    if (!user) {
+      throw new NotFoundException(
+        `User dengan email ${passwordRecoveryDto.email} tidak ditemukan`,
+      );
+    }
+
+    // Simpan password baru dalam bentuk hash Argon2id
+    await this.usersService.updatePassword(
+      user.id,
+      passwordRecoveryDto.newPassword,
+    );
+
+    // Hapus reset token setelah berhasil dipakai (sekali pakai)
+    this.resetTokens.delete(passwordRecoveryDto.email);
+
+    return {
+      message: 'Password berhasil diubah',
+    };
+  }
+
+  /**
+   * Memverifikasi apakah password input cocok dengan hash Argon2id milik user di database.
+   */
+  async verifyPassword(verifyPasswordDto: VerifyPasswordDto): Promise<{
+    message: string;
+    isValid: boolean;
+  }> {
+    const user = await this.usersService.findByEmailWithPassword(
+      verifyPasswordDto.email,
+    );
+
+    if (!user) {
+      throw new NotFoundException(
+        `User dengan email ${verifyPasswordDto.email} tidak ditemukan`,
+      );
+    }
+
+    const isValid = await argon2.verify(
+      user.password,
+      verifyPasswordDto.password,
+    );
+
+    return {
+      message: isValid ? 'Password sesuai' : 'Password tidak sesuai',
+      isValid,
+    };
+  }
+
+  /**
+   * Helper internal untuk membuat:
+   * 1. JWT access token dengan payload minimal `{ sub: userId }`
+   * 2. Refresh token acak (48 byte) yang hash-nya disimpan ke tabel `refresh_tokens`
+   */
+  private async issueTokens(userId: string): Promise<{
+    access_token: string;
+    token_type: string;
+    expires_in: number;
+    refresh_token: string;
+  }> {
+    // Payload minimal: hanya simpan ID user (`sub`), jangan masukkan data sensitif atau daftar permission
+    const payload = { sub: userId };
+    const accessToken = await this.jwtService.signAsync(payload);
+
+    // Buat refresh token acak dan simpan hash-nya di database
+    const rawRefreshToken = randomBytes(48).toString('hex');
+    const tokenEntity = this.refreshTokenRepository.create({
+      userId,
+      tokenHash: this.hashToken(rawRefreshToken),
+      expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_MS),
+      revokedAt: null,
+    });
+    await this.refreshTokenRepository.save(tokenEntity);
+
+    const expiresInSeconds = this.parseExpiresInSeconds(
+      this.configService.get<string>('JWT_EXPIRES_IN') ?? '15m',
+    );
+
+    return {
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: expiresInSeconds,
+      refresh_token: rawRefreshToken,
+    };
+  }
+
+  // Menghasilkan hash SHA-256 untuk menyimpan token secara aman
+  private hashToken(token: string): string {
+    return createHash('sha256').update(token).digest('hex');
+  }
+
+  // Mengonversi format durasi seperti '15m', '1h', '7d' menjadi detik untuk field `expires_in`
+  private parseExpiresInSeconds(value: string): number {
+    const match = /^(\d+)([smhd]?)$/.exec(value.trim());
+    if (!match) {
+      return 900; // Default 15 menit (900 detik)
+    }
+    const amount = Number(match[1]);
+    switch (match[2]) {
+      case 's':
+        return amount;
+      case 'm':
+        return amount * 60;
+      case 'h':
+        return amount * 3600;
+      case 'd':
+        return amount * 86400;
+      default:
+        return amount;
+    }
+  }
 }

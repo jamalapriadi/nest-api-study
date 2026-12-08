@@ -1,6 +1,8 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import request from 'supertest';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
+import { PermissionsGuard } from '../common/guards/permissions.guard.js';
 import { BooksController } from './books.controller.js';
 import { BooksService } from './books.service.js';
 
@@ -34,7 +36,12 @@ describe('BooksController', () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [BooksController],
       providers: [{ provide: BooksService, useValue: booksService }],
-    }).compile();
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(PermissionsGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
 
     app = module.createNestApplication();
     app.useGlobalPipes(
@@ -89,7 +96,7 @@ describe('BooksController', () => {
       .expect(201)
       .expect(book);
 
-    expect(booksService.create).toHaveBeenCalledWith(samplePayload);
+    expect(booksService.create).toHaveBeenCalledWith(samplePayload, undefined);
   });
 
   it('rejects create when authorIds is empty or invalid', async () => {
@@ -121,7 +128,11 @@ describe('BooksController', () => {
       .expect(200)
       .expect(updated);
 
-    expect(booksService.update).toHaveBeenCalledWith('book-id', updatedPayload);
+    expect(booksService.update).toHaveBeenCalledWith(
+      'book-id',
+      updatedPayload,
+      undefined,
+    );
   });
 
   it('removes a book by id', async () => {
@@ -136,6 +147,6 @@ describe('BooksController', () => {
       .expect(200)
       .expect(result);
 
-    expect(booksService.remove).toHaveBeenCalledWith('book-id');
+    expect(booksService.remove).toHaveBeenCalledWith('book-id', undefined);
   });
 });

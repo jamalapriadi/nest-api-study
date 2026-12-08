@@ -1,6 +1,8 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import request from 'supertest';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
+import { PermissionsGuard } from '../common/guards/permissions.guard.js';
 import { AuthorController } from './author.controller.js';
 import { AuthorService } from './author.service.js';
 
@@ -24,7 +26,12 @@ describe('AuthorController', () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [AuthorController],
       providers: [{ provide: AuthorService, useValue: authorService }],
-    }).compile();
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(PermissionsGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
 
     app = module.createNestApplication();
     app.useGlobalPipes(

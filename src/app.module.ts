@@ -17,14 +17,25 @@ import { PaymentsModule } from './payments/payments.module.js';
 import { ShipmentsModule } from './shipments/shipments.module.js';
 import { RolesModule } from './roles/roles.module.js';
 import { PermissionsModule } from './permissions/permissions.module.js';
+import { CommonModule } from './common/common.module.js';
+import { CaslModule } from './casl/casl.module.js';
   
 
+/**
+ * Modul akar (Root Module) dari aplikasi NestJS.
+ * Decorator @Module menyatukan seluruh modul fitur, konfigurasi environment,
+ * koneksi database TypeORM, controller, dan provider utama aplikasi.
+ */
 @Module({
   imports: [
+    // Modul fitur buku dan autentikasi
     BooksModule, 
     AuthModule,
+    // Konfigurasi pembacaan file .env dan validasi variabel environment saat startup menggunakan Joi
     ConfigModule.forRoot({
+      // Membuat ConfigService tersedia di seluruh modul tanpa perlu import ulang
       isGlobal: true,
+      // Skema validasi Joi: aplikasi akan gagal start lebih awal jika variabel wajib tidak diset
       validationSchema: Joi.object({
         PORT: Joi.number().default(3000),
         NODE_ENV: Joi.string()
@@ -34,11 +45,15 @@ import { PermissionsModule } from './permissions/permissions.module.js';
         DB_PORT: Joi.number().default(5432),
         DB_USERNAME: Joi.string().required(),
         DB_PASSWORD: Joi.string().required(),
-        DB_DATABASE: Joi.string().required()
+        DB_DATABASE: Joi.string().required(),
+        JWT_SECRET: Joi.string().required(),
+        JWT_EXPIRES_IN: Joi.string().default('15m'),
       })
     }),
 
+    // Konfigurasi koneksi database PostgreSQL secara asinkron menggunakan ConfigService
     TypeOrmModule.forRootAsync({
+      // Menyuntikkan ConfigService agar dapat dipakai di dalam fungsi useFactory
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
         type: 'postgres',
@@ -48,13 +63,15 @@ import { PermissionsModule } from './permissions/permissions.module.js';
         password: configService.get<string>('DB_PASSWORD'),
         database: configService.get<string>('DB_DATABASE'),
 
+        // Memuat otomatis semua entity yang didaftarkan melalui TypeOrmModule.forFeature() di tiap modul
         autoLoadEntities:true, 
 
-        // Matikan synchronize agar skema dikelola melalui migrasi
+        // Matikan synchronize agar skema dikelola melalui migrasi (lebih aman untuk produksi)
         synchronize: false
       })
     }),
 
+    // Modul-modul domain/fitur aplikasi
     UsersModule,
 
     AuthorModule,
@@ -73,13 +90,24 @@ import { PermissionsModule } from './permissions/permissions.module.js';
 
     RolesModule,
 
-    PermissionsModule
+    PermissionsModule,
+
+    // Modul utilitas bersama dan modul otorisasi CASL (RBAC/ABAC)
+    CommonModule,
+
+    CaslModule
   ],
   controllers: [AppController],
   providers: [AppService],
 })
 export class AppModule implements NestModule{
+  /**
+   * Mendaftarkan middleware HTTP pada aplikasi.
+   * Implementasi interface NestModule memungkinkan kita mengatur middleware
+   * yang berjalan sebelum request masuk ke route handler.
+   */
   configure(consumer: MiddlewareConsumer) {
+    // Menerapkan LogMiddlewareMiddleware ke semua rute ('*') untuk mencatat setiap request HTTP
     consumer.apply(LogMiddlewareMiddleware).forRoutes('*');
   }
 }
